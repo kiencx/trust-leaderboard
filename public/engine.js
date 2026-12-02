@@ -2,11 +2,16 @@
 // Only the Trust Wallet leaderboard (wallet list) goes through /api/leaderboard because that API blocks CORS.
 
 export const RPCS = ['https://bsc-rpc.publicnode.com', 'https://bsc.publicnode.com'];
-// PublicNode BSC dropped historical log indices below block 135,000,000 (silently returning []).
-// Use NodeReal (50k-block range, all 21 tokens in 1 call) + 48.club fallback for blocks below the cutoff.
+// Campaign log scan: NodeReal is the only free RPC that still keeps logs back to the campaign start.
+// PublicNode and 48.club only keep a rolling window of recent blocks (PublicNode ~500k blocks and it silently
+// returns [] below that, 48.club ~1.1M blocks and it answers "header not found" below that).
+// So: NodeReal primary (50k-block range, all 21 tokens in 1 call), 48.club fallback only where it still has
+// the blocks, and never PublicNode for the campaign scan (an empty answer there could silently drop trades).
 const ARCHIVE_LOG_RPC = 'https://bsc-mainnet.nodereal.io/v1/64a9df0874fb4a93b9d0a3849de012d3';
 const BACKUP_LOG_RPC = 'https://rpc-bsc.48.club';
-const PUBLICNODE_MIN_BLOCK = 135_000_000;
+const PRUNED_RE = /header not found|missing trie node|pruned|history.*(unavailable|not available)/i;
+class PrunedError extends Error {}
+let backupMinBlock = 0; // learned at runtime: 48.club has no logs below this block
 const RECEIPT_RPCS = [
   'https://bsc-dataseed.bnbchain.org',
   'https://bsc-dataseed1.bnbchain.org',
@@ -61,7 +66,6 @@ const STABLES = new Set([
 const USEROP_EVENT = '0x49628fd1471006c1482da88028e9ce4dbb080b815c9b0344d39e5a8e6ec1419f';
 const SYMBOL = Object.fromEntries(Object.entries(TOKENS).map(([s, a]) => [a, s]));
 const ALL_TOKENS = Object.values(TOKENS);
-const TOKEN_GROUPS = (() => { const a = ALL_TOKENS, g = []; for (let i = 0; i < a.length; i += 10) g.push(a.slice(i, i + 10)); return g; })();
 
 // ---------- cache (IndexedDB, per browser; localStorage is too small once receipts are cached) ----------
 function emptyCache() { return { v: 1, startBlock: 0, endBlock: 0, scanned: {}, logs: {}, rx: {} }; }
@@ -143,9 +147,10 @@ export async function getLogsRange(f, t, address, topics, depth = 0) {
   const b = await getLogsRange(m + 1, t, address, topics, depth + 1);
   return a.concat(b);
 }
-// Archive eth_getLogs for blocks below PublicNode's 135,000,000 log index cutoff:
-// primary = NodeReal (up to 50k blocks, all 21 tokens in 1 call), fallback = rpc-bsc.48.club (5k-block sub-chunks).
+// Fallback eth_getLogs on rpc-bsc.48.club (5k-block sub-chunks). Throws PrunedError right away
+// (no retries) when the range is older than what 48.club still keeps.
 async function getBackupLogsRange(f, t, address, topics) {
+  if (f < backupMinBlock) throw new PrunedError(`48.club không còn lưu block ${f}`);
   const subs = [];
   for (let s = f; s <= t; s += 5000) subs.push([s, Math.min(t, s + 4999)]);
   const out = [];
@@ -160,47 +165,58 @@ async function getBackupLogsRange(f, t, address, topics) {
         if (!Array.isArray(j.result)) throw new Error('invalid backup getLogs response');
         out.push(...j.result);
         return;
-      } catch (e) { lastErr = e; await sleep(1000 * (attempt + 1)); }
+      } catch (e) {
+        if (e instanceof PrunedError) throw e;
+        if (PRUNED_RE.test(e.message)) {
+          backupMinBlock = Math.max(backupMinBlock, st + 1);
+          throw new PrunedError(`48.club không còn lưu block ${sf}–${st} (${e.message})`);
+        }
+        lastErr = e; await sleep(1000 * (attempt + 1));
+      }
     }
-    throw new Error('backup eth_getLogs: ' + lastErr.message);
+    throw new Error('48.club eth_getLogs: ' + lastErr.message);
   });
   return out;
 }
-async function getArchiveLogsRange(f, t, address, topics, { allowPublicNode = false, depth = 0 } = {}) {
+// One NodeReal eth_getLogs call with retries. Throws with e.limit = true when the range returns too many results.
+async function nodeRealLogs(f, t, address, topics, tries, baseWait) {
   let lastErr;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < tries; attempt++) {
+    if (attempt) await sleep(baseWait * 2 ** (attempt - 1) + Math.random() * 500);
     try {
       const r = await fetch(ARCHIVE_LOG_RPC, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: ++rpcId, method: 'eth_getLogs', params: [{ fromBlock: hex(f), toBlock: hex(t), address, topics }] }), signal: AbortSignal.timeout(35_000) });
-      if (r.status === 429) { lastErr = new Error('HTTP 429'); if (allowPublicNode) break; await sleep(1500 * (attempt + 1)); continue; }
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const j = await r.json();
       if (j.error) throw new Error(j.error.message || JSON.stringify(j.error));
-      if (!Array.isArray(j.result)) throw new Error('invalid archive getLogs response');
+      if (!Array.isArray(j.result)) throw new Error('invalid NodeReal getLogs response');
       return j.result;
     } catch (e) {
       lastErr = e;
-      if (/max results|exceed|too large|limit/i.test(e.message)) {
-        if (t - f >= 2000 && depth < 4) {
-          const m = (f + t) >> 1;
-          const a = await getArchiveLogsRange(f, m, address, topics, { allowPublicNode, depth: depth + 1 });
-          const b = await getArchiveLogsRange(m + 1, t, address, topics, { allowPublicNode, depth: depth + 1 });
-          return a.concat(b);
-        }
-        break;
-      }
-      await sleep(1000 * (attempt + 1));
+      if (/max results|exceed|too large|limit/i.test(e.message)) { e.limit = true; throw e; } // retrying the same range won't help
     }
   }
-  // Fallback: for blocks >= 135M use PublicNode (10-address groups, 25k chunks); for < 135M use 48.club (5k chunks)
-  if (allowPublicNode) {
-    const out = [];
-    const groups = Array.isArray(address) && address.length > 10 ? TOKEN_GROUPS : [address];
-    const subs = [];
-    for (let s = f; s <= t; s += CHUNK) for (const g of groups) subs.push([s, Math.min(t, s + CHUNK - 1), g]);
-    await pool(subs, 3, async ([sf, st, g]) => out.push(...await getLogsRange(sf, st, g, topics)));
-    return out;
+  throw lastErr;
+}
+// Campaign eth_getLogs: NodeReal (retries, then smaller ranges) -> 48.club (only if it still has the blocks)
+// -> NodeReal again with longer waits, since it is the only node left with that history.
+async function getArchiveLogsRange(f, t, address, topics, depth = 0) {
+  let firstErr;
+  try { return await nodeRealLogs(f, t, address, topics, 3, 1500); }
+  catch (e) {
+    firstErr = e;
+    // Too many results, or slow/rate-limited on a big range: smaller ranges answer faster and more reliably.
+    const transient = /timeout|timed out|abort|HTTP (429|5\d\d)|fetch|network/i.test(e.message);
+    if (t - f >= 2000 && (e.limit ? depth < 4 : transient && depth < 2)) {
+      const m = (f + t) >> 1;
+      const a = await getArchiveLogsRange(f, m, address, topics, depth + 1);
+      const b = await getArchiveLogsRange(m + 1, t, address, topics, depth + 1);
+      return a.concat(b);
+    }
   }
-  return getBackupLogsRange(f, t, address, topics);
+  try { return await getBackupLogsRange(f, t, address, topics); }
+  catch (e) { if (!(e instanceof PrunedError)) throw new Error(`NodeReal: ${firstErr.message}; ${e.message}`); }
+  try { return await nodeRealLogs(f, t, address, topics, 3, 5000); }
+  catch (e) { throw new Error(`NodeReal (node miễn phí duy nhất còn lưu block ${f.toLocaleString('en-US')}–${t.toLocaleString('en-US')}) không phản hồi: ${e.message}; node dự phòng 48.club đã xoá dữ liệu cũ này`); }
 }
 async function rpcBatch(calls) {
   const startIdx = batchRR++;
@@ -244,13 +260,10 @@ export async function refresh({ extraWallets = [], detailWallet = '', onProgress
   const detailW = detailWallet.toLowerCase();
 
   step('Đang tải danh sách ví, giá token & block mới nhất');
-  const [official, ds, headHex, pnOk] = await Promise.all([
+  const [official, ds, headHex] = await Promise.all([
     fetch('/api/leaderboard', { signal: AbortSignal.timeout(30_000) }).then(r => { if (!r.ok) throw new Error('API Trust Wallet lỗi ' + r.status); return r.json(); }),
     fetch('https://api.dexscreener.com/tokens/v1/bsc/' + [...Object.values(TOKENS), WBNB].join(','), { signal: AbortSignal.timeout(30_000) }).then(r => r.json()).catch(() => []),
     rpc('eth_blockNumber', []),
-    // Verify PublicNode still has logs starting at PUBLICNODE_MIN_BLOCK (future-proof against further pruning)
-    fetch(RPCS[0], { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: ++rpcId, method: 'eth_getLogs', params: [{ fromBlock: hex(PUBLICNODE_MIN_BLOCK), toBlock: hex(PUBLICNODE_MIN_BLOCK + 1000), address: [TOKENS.ANTB], topics: [TRANSFER] }] }), signal: AbortSignal.timeout(10_000) })
-      .then(r => r.json()).then(j => Array.isArray(j.result) && j.result.length > 0).catch(() => false),
   ]);
   const officialMap = Object.fromEntries((official.entries || []).map(e => [e.address.toLowerCase(), e]));
   const wallets = [...new Set([...Object.keys(officialMap), ...extraWallets.map(w => w.toLowerCase())])];
@@ -358,9 +371,7 @@ export async function refresh({ extraWallets = [], detailWallet = '', onProgress
   };
 
   // Scan block windows per wallet group using 50k-block windows with ALL 21 tokens in 1 call (NodeReal primary).
-  // Split at PUBLICNODE_MIN_BLOCK so any >=135M window can fall back cleanly to PublicNode on 429,
-  // while <135M windows fall back to 48.club (never PublicNode, which has no logs <135M).
-  const pnCut = pnOk ? PUBLICNODE_MIN_BLOCK : Infinity;
+  // Every window goes through getArchiveLogsRange (NodeReal -> 48.club if it still has the blocks -> NodeReal again).
   const byFrom = {};
   for (const w of wallets) { const from = (cache.scanned[w] ?? cache.startBlock - 1) + 1; if (from <= head) (byFrom[from] ||= []).push(w); }
   const windows = [];
@@ -369,17 +380,8 @@ export async function refresh({ extraWallets = [], detailWallet = '', onProgress
     for (let i = 0; i < ws.length; i += WALLET_GROUP) {
       const group = { wallets: ws.slice(i, i + WALLET_GROUP), done: new Map(), next: startF };
       const topicAddrs = group.wallets.map(pad);
-      if (startF < pnCut) {
-        const archEnd = Math.min(head, pnCut - 1);
-        for (let f = startF; f <= archEnd; f += ARCHIVE_CHUNK) {
-          windows.push({ group, f, t: Math.min(archEnd, f + ARCHIVE_CHUNK - 1), topicAddrs, allowPublicNode: false, remaining: 2, logs: [] });
-        }
-      }
-      if (head >= pnCut) {
-        const recStart = Math.max(startF, pnCut);
-        for (let f = recStart; f <= head; f += ARCHIVE_CHUNK) {
-          windows.push({ group, f, t: Math.min(head, f + ARCHIVE_CHUNK - 1), topicAddrs, allowPublicNode: true, remaining: 2, logs: [] });
-        }
+      for (let f = startF; f <= head; f += ARCHIVE_CHUNK) {
+        windows.push({ group, f, t: Math.min(head, f + ARCHIVE_CHUNK - 1), topicAddrs, remaining: 2, logs: [] });
       }
     }
   }
@@ -396,7 +398,7 @@ export async function refresh({ extraWallets = [], detailWallet = '', onProgress
     }
   };
 
-  // Pipelined receipt fetcher: runs on RECEIPT_RPCS (Binance dataseeds) in parallel with eth_getLogs (PublicNode)
+  // Pipelined receipt fetcher: runs on RECEIPT_RPCS (Binance dataseeds) in parallel with eth_getLogs (NodeReal)
   const walletsByTx = {};
   const queuedTxs = new Set();
   const pendingTxs = [];
@@ -450,7 +452,7 @@ export async function refresh({ extraWallets = [], detailWallet = '', onProgress
   };
 
   // All windows run through NodeReal (50k blocks, all 21 tokens -> ~12 windows / 24 calls total),
-  // with automatic fallback to PublicNode (>=135M) or 48.club (<135M) on 429.
+  // with fallback to 48.club only for blocks it still keeps.
   const logJobs = [];
   for (const win of windows) {
     logJobs.push({ win, g: ALL_TOKENS, topics: [TRANSFER, win.topicAddrs] });
@@ -464,7 +466,7 @@ export async function refresh({ extraWallets = [], detailWallet = '', onProgress
       step('Đang quét giao dịch on-chain (BSC)', 0, windows.length);
       await pool(logJobs, 2, async j => {
         if (aborted) return;
-        const logs = await getArchiveLogsRange(j.win.f, j.win.t, j.g, j.topics, { allowPublicNode: j.win.allowPublicNode });
+        const logs = await getArchiveLogsRange(j.win.f, j.win.t, j.g, j.topics);
         addLogs(logs, j.win);
         if (--j.win.remaining === 0) {
           enqueueNeededFrom(j.win.logs);
@@ -502,7 +504,7 @@ export async function refresh({ extraWallets = [], detailWallet = '', onProgress
   } catch (e) {
     aborted = true;
     await flushSave(cache);
-    throw new Error(`RPC công khai của BSC đang quá tải (${e.message}). Phần đã quét đã được lưu — bấm Fetch để quét tiếp.`);
+    throw new Error(`Không quét xong dữ liệu on-chain: ${e.message}. Phần đã quét đã được lưu`);
   }
   await flushSave(cache);
 
